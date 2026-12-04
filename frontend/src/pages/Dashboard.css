@@ -872,3 +872,32 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+
+/* ── CSV / JSON Export Chips ── */
+.row-export-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.export-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: rgba(212, 122, 91, 0.12);
+  border: 1px solid rgba(212, 122, 91, 0.26);
+  color: #f2b7a9;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.export-chip-btn:hover {
+  background: rgba(212, 122, 91, 0.26);
+  color: #fdfaf7;
+}

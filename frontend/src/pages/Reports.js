@@ -1,28 +1,23 @@
 // src/pages/Reports.js
 import React, { useState, useEffect, useMemo } from 'react';
-import { 
-  FileText, 
-  Download, 
-  Calendar, 
+import {
+  FileText,
+  Download,
+  Calendar,
   Search,
   Filter,
   ArrowUpDown,
-  Eye,
   Trash2,
-  TrendingUp,
-  TrendingDown,
   BarChart3,
   PieChart,
   Clock,
-  User,
   CheckCircle,
   AlertCircle,
-  MoreVertical,
-  ChevronRight,
   Sparkles,
-  FileArchive,
   RefreshCw,
-  Loader2
+  Loader2,
+  FileSpreadsheet,
+  FileJson
 } from 'lucide-react';
 import api from '../utils/api';
 import './Reports.css';
@@ -33,7 +28,6 @@ export default function Reports() {
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState('date');
   const [sortOrder, setSortOrder] = useState('desc');
-  const [selectedReport, setSelectedReport] = useState(null);
   const [viewMode, setViewMode] = useState('list');
   const [filterStatus, setFilterStatus] = useState('all');
 
@@ -51,16 +45,21 @@ export default function Reports() {
             year: 'numeric'
           });
           const mins = Math.max(1, Math.round((s.duration_sec || 0) / 60));
-          const statusRaw = (s.final_stats?.status || s.status || 'SAFE').toUpperCase();
-          
-          let score = 94;
+          const summary = s.summary || {};
+          const finalStats = s.final_stats || {};
+          const statusRaw = (summary.dominant_status || finalStats.status || s.status || 'SAFE').toUpperCase();
+
+          let score = summary.posture_score ?? finalStats.posture_score;
+          if (score === undefined || score === null) {
+            score = statusRaw === 'WARNING' ? 75 : (statusRaw === 'DANGER' || statusRaw === 'NON-SAFE' ? 55 : 94);
+          }
+          score = Math.round(Number(score));
+
           let uiStatus = 'excellent';
-          if (statusRaw === 'WARNING') {
-            score = 75;
-            uiStatus = 'fair';
-          } else if (statusRaw === 'DANGER') {
-            score = 55;
+          if (score < 70 || statusRaw === 'DANGER' || statusRaw === 'NON-SAFE') {
             uiStatus = 'poor';
+          } else if (score < 85 || statusRaw === 'WARNING') {
+            uiStatus = 'fair';
           }
 
           return {
@@ -68,13 +67,11 @@ export default function Reports() {
             name: `Ergonomic_Report_${s.id.slice(-6)}.pdf`,
             date: dateStr,
             rawDate: started,
-            size: s.has_pdf ? '1.4 MB' : 'Telemetry',
-            score: score,
+            size: s.has_pdf ? 'PDF Ready' : 'Summary Only',
+            score,
             status: uiStatus,
             duration: `${mins} min${mins > 1 ? 's' : ''}`,
-            sessions: 1,
             hasPdf: s.has_pdf,
-            hasRecommendations: true,
             finalStats: s.final_stats || {},
           };
         });
@@ -93,33 +90,29 @@ export default function Reports() {
 
   const getStatusConfig = (status) => {
     const configs = {
-      'excellent': { 
-        label: 'Excellent', 
-        color: '#10b981', 
+      'excellent': {
+        label: 'Excellent',
+        color: '#10b981',
         bg: 'rgba(16, 185, 129, 0.1)',
         icon: CheckCircle,
-        barColor: '#10b981'
       },
-      'good': { 
-        label: 'Good', 
-        color: '#3b82f6', 
-        bg: 'rgba(37, 99, 235, 0.1)',
+      'good': {
+        label: 'Good',
+        color: '#f2b7a9',
+        bg: 'rgba(212, 122, 91, 0.14)',
         icon: CheckCircle,
-        barColor: '#3b82f6'
       },
-      'fair': { 
-        label: 'Fair', 
-        color: '#f59e0b', 
+      'fair': {
+        label: 'Fair',
+        color: '#f59e0b',
         bg: 'rgba(245, 158, 11, 0.1)',
         icon: AlertCircle,
-        barColor: '#f59e0b'
       },
-      'poor': { 
-        label: 'Needs Improvement', 
-        color: '#ef4444', 
+      'poor': {
+        label: 'Needs Improvement',
+        color: '#ef4444',
         bg: 'rgba(239, 68, 68, 0.1)',
         icon: AlertCircle,
-        barColor: '#ef4444'
       },
     };
     return configs[status] || configs['good'];
@@ -127,32 +120,27 @@ export default function Reports() {
 
   const getScoreColor = (score) => {
     if (score >= 90) return '#10b981';
-    if (score >= 75) return '#3b82f6';
+    if (score >= 75) return '#f2b7a9';
     if (score >= 60) return '#f59e0b';
     return '#ef4444';
   };
 
-  const getScoreBarWidth = (score) => {
-    return Math.max(10, score);
-  };
+  const getScoreBarWidth = (score) => Math.max(10, score);
 
   const filteredReports = useMemo(() => {
     let result = [...reports];
-    
-    // Status filter
+
     if (filterStatus !== 'all') {
       result = result.filter(r => r.status === filterStatus);
     }
 
-    // Search filter
     if (searchTerm) {
-      result = result.filter(report => 
+      result = result.filter(report =>
         report.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
         report.date.toLowerCase().includes(searchTerm.toLowerCase())
       );
     }
-    
-    // Sorting
+
     result.sort((a, b) => {
       let comparison = 0;
       switch (sortBy) {
@@ -170,7 +158,7 @@ export default function Reports() {
       }
       return sortOrder === 'asc' ? comparison : -comparison;
     });
-    
+
     return result;
   }, [reports, searchTerm, sortBy, sortOrder, filterStatus]);
 
@@ -185,10 +173,14 @@ export default function Reports() {
 
   const handleDownload = (report) => {
     if (report.hasPdf) {
-      window.open(api.downloadUrl(`/api/sessions/${report.id}/pdf`), '_blank');
+      api.openDownload(`/api/sessions/${report.id}/pdf`);
     } else {
-      window.open(api.downloadUrl('/api/download_pdf'), '_blank');
+      api.openDownload('/api/download_pdf');
     }
+  };
+
+  const handleExport = (reportId, format) => {
+    api.openDownload(`/api/sessions/${reportId}/export?format=${format}`);
   };
 
   const handleDelete = async (reportId) => {
@@ -221,7 +213,6 @@ export default function Reports() {
 
   return (
     <div className="reports-page">
-      {/* Header */}
       <div className="reports-header">
         <div className="header-left">
           <div className="header-badge">
@@ -230,7 +221,7 @@ export default function Reports() {
           </div>
           <h1 className="page-title">Personalized Reports</h1>
           <p className="page-subtitle">
-            Access your real session logs, AI-generated ergonomic insights, and downloadable PDF reports
+            Access your averaged session summaries, CSV/JSON exports, and downloadable PDF reports
           </p>
         </div>
         <div className="header-right">
@@ -241,7 +232,6 @@ export default function Reports() {
         </div>
       </div>
 
-      {/* Stats Cards */}
       <div className="stats-grid">
         <div className="stat-card">
           <div className="stat-icon-wrapper blue">
@@ -281,7 +271,6 @@ export default function Reports() {
         </div>
       </div>
 
-      {/* Toolbar */}
       <div className="reports-toolbar">
         <div className="toolbar-left">
           <div className="search-wrapper">
@@ -294,7 +283,7 @@ export default function Reports() {
               onChange={(e) => setSearchTerm(e.target.value)}
             />
             {searchTerm && (
-              <button 
+              <button
                 className="search-clear"
                 onClick={() => setSearchTerm('')}
               >
@@ -303,13 +292,13 @@ export default function Reports() {
             )}
           </div>
           <div className="view-toggle">
-            <button 
+            <button
               className={`view-btn ${viewMode === 'list' ? 'active' : ''}`}
               onClick={() => setViewMode('list')}
             >
               <FileText className="view-icon" />
             </button>
-            <button 
+            <button
               className={`view-btn ${viewMode === 'grid' ? 'active' : ''}`}
               onClick={() => setViewMode('grid')}
             >
@@ -320,7 +309,7 @@ export default function Reports() {
         <div className="toolbar-right">
           <div className="filter-group">
             <Filter className="filter-icon" />
-            <select 
+            <select
               className="filter-select"
               value={filterStatus}
               onChange={(e) => setFilterStatus(e.target.value)}
@@ -334,9 +323,8 @@ export default function Reports() {
         </div>
       </div>
 
-      {/* Loading state */}
       {isLoading ? (
-        <div style={{ textAlign: 'center', padding: '60px 0', color: '#60a5fa' }}>
+        <div style={{ textAlign: 'center', padding: '60px 0', color: '#f2b7a9' }}>
           <Loader2 className="spinning" size={36} style={{ margin: '0 auto 16px' }} />
           <p>Loading your sessions from MongoDB Atlas...</p>
         </div>
@@ -364,7 +352,7 @@ export default function Reports() {
               <FileText className="empty-icon" />
               <h3 className="empty-title">No sessions recorded yet</h3>
               <p className="empty-description">
-                Start a monitoring session from the Live Monitor page to automatically record telemetry and generate your first AI report.
+                Start a monitoring session from the Live Monitor page to record session summaries and generate your AI report.
               </p>
             </div>
           ) : (
@@ -373,10 +361,10 @@ export default function Reports() {
               const StatusIcon = statusConfig.icon;
               const scoreColor = getScoreColor(report.score);
               const barWidth = getScoreBarWidth(report.score);
-              
+
               return (
-                <div 
-                  key={report.id} 
+                <div
+                  key={report.id}
                   className="report-item"
                   style={{ animationDelay: `${index * 0.05}s` }}
                 >
@@ -413,9 +401,9 @@ export default function Reports() {
 
                     <div className="report-score">
                       <div className="score-bar-wrapper">
-                        <div 
+                        <div
                           className="score-bar"
-                          style={{ 
+                          style={{
                             width: `${barWidth}%`,
                             backgroundColor: scoreColor
                           }}
@@ -427,9 +415,9 @@ export default function Reports() {
                     </div>
 
                     <div className="report-status">
-                      <span 
+                      <span
                         className="status-badge"
-                        style={{ 
+                        style={{
                           background: statusConfig.bg,
                           color: statusConfig.color
                         }}
@@ -440,14 +428,30 @@ export default function Reports() {
                     </div>
 
                     <div className="report-actions">
-                      <button 
+                      <button
+                        className="export-mini-btn"
+                        title="Export CSV"
+                        onClick={() => handleExport(report.id, 'csv')}
+                      >
+                        <FileSpreadsheet size={13} />
+                        CSV
+                      </button>
+                      <button
+                        className="export-mini-btn"
+                        title="Export JSON"
+                        onClick={() => handleExport(report.id, 'json')}
+                      >
+                        <FileJson size={13} />
+                        JSON
+                      </button>
+                      <button
                         className="action-btn download"
                         title="Download PDF"
                         onClick={() => handleDownload(report)}
                       >
                         <Download className="action-icon" />
                       </button>
-                      <button 
+                      <button
                         className="action-btn delete"
                         title="Delete Session"
                         onClick={() => handleDelete(report.id)}
@@ -467,17 +471,20 @@ export default function Reports() {
             const statusConfig = getStatusConfig(report.status);
             const StatusIcon = statusConfig.icon;
             const scoreColor = getScoreColor(report.score);
-            
+
             return (
               <div key={report.id} className="report-grid-card">
                 <div className="grid-card-header">
                   <div className="grid-card-icon">
                     <FileText className="grid-icon" />
                   </div>
-                  <div className="grid-card-badge" style={{ 
-                    background: statusConfig.bg,
-                    color: statusConfig.color
-                  }}>
+                  <div
+                    className="grid-card-badge"
+                    style={{
+                      background: statusConfig.bg,
+                      color: statusConfig.color
+                    }}
+                  >
                     <StatusIcon className="grid-badge-icon" />
                     {statusConfig.label}
                   </div>
@@ -492,9 +499,9 @@ export default function Reports() {
                 </div>
                 <div className="grid-card-score">
                   <div className="grid-score-wrapper">
-                    <div 
+                    <div
                       className="grid-score-bar"
-                      style={{ 
+                      style={{
                         width: `${getScoreBarWidth(report.score)}%`,
                         backgroundColor: scoreColor
                       }}
@@ -507,9 +514,15 @@ export default function Reports() {
                 <div className="grid-card-actions">
                   <button className="grid-action-btn primary" onClick={() => handleDownload(report)}>
                     <Download className="grid-action-icon" />
-                    Download
+                    PDF
                   </button>
-                  <button className="grid-action-btn" onClick={() => handleDelete(report.id)}>
+                  <button className="grid-action-btn" onClick={() => handleExport(report.id, 'csv')} title="Export CSV">
+                    CSV
+                  </button>
+                  <button className="grid-action-btn" onClick={() => handleExport(report.id, 'json')} title="Export JSON">
+                    JSON
+                  </button>
+                  <button className="grid-action-btn" onClick={() => handleDelete(report.id)} title="Delete">
                     <Trash2 className="grid-action-icon" />
                   </button>
                 </div>
@@ -519,11 +532,10 @@ export default function Reports() {
         </div>
       )}
 
-      {/* Footer Info */}
       <div className="reports-footer">
         <p>
-          Sessions and AI reports are saved to your account in MongoDB Atlas.
-          <span className="footer-highlight"> GridFS storage</span> keeps your high-fidelity PDF documents accessible anytime.
+          Averaged session summaries and AI reports are saved to your account in MongoDB Atlas.
+          <span className="footer-highlight"> GridFS storage</span> keeps your PDF documents accessible anytime without database bloat.
         </p>
       </div>
     </div>

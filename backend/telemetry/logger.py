@@ -1,207 +1,238 @@
 """
 Telemetry Logger Module.
-Records frame-by-frame ergonomic measurements, safety statuses, and wellness alerts to structured JSONL logs.
+Accumulates per-frame ergonomic measurements in memory, computes exact session averages
+for compact DB persistence on session end, and writes a single lightweight local JSON file
+(`last_session.json`) from the most recent session without bloating disk or MongoDB.
 """
 
 import json
 import math
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 
 from backend.paths import LOGS_DIR
+
 DEFAULT_LOGS_DIR = LOGS_DIR
+
+_AVG_FIELDS = (
+    "estimated_distance_cm",
+    "head_pitch_deg",
+    "head_yaw_deg",
+    "head_roll_deg",
+    "shoulder_tilt_deg",
+    "mean_eye_open_ratio",
+    "blink_rate_per_min",
+)
 
 
 class TelemetryLogger:
     """
-    Frame-by-frame local recorder with compact, one-second MongoDB rollups.
+    Lightweight session telemetry accumulator.
 
-    The local JSONL file remains frame-level so PDF reports retain their
-    resolution. MongoDB receives one aggregate document per second instead of
-    one document per camera frame.
+    - Stores exact running averages across all processed frames (zero loss of accuracy).
+    - Keeps a bounded timeline (`max_records`) in memory for PDF plots and `last_session.json`.
+    - Writes ONLY one local JSON file (`last_session.json`) on session close and cleans up
+      any legacy timestamped telemetry files so local storage stays tiny.
+    - Performs zero per-frame or per-second MongoDB inserts; session averages are written once
+      to the session document after the session ends.
     """
+
     def __init__(
         self,
         logs_dir: Optional[Path] = None,
         filename: Optional[str] = None,
         session_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        max_records: int = 600,
     ):
-        self.logs_dir = logs_dir or DEFAULT_LOGS_DIR
+        self.logs_dir = Path(logs_dir) if logs_dir else DEFAULT_LOGS_DIR
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.session_id = session_id
         self.user_id = user_id
+        self.max_records = max(100, int(max_records))
 
-        if not filename:
-            timestr = time.strftime("%Y%m%d_%H%M%S")
-            filename = f"telemetry_{timestr}.jsonl"
-
-        self.log_file = self.logs_dir / filename
-        self.latest_log_file = self.logs_dir / "latest_telemetry.jsonl"
-
-        self._f = open(self.log_file, "a", encoding="utf-8")
+        self.log_file = self.logs_dir / (filename or "last_session.json")
         self.frame_count = 0
-        self._last_flush_time = time.monotonic()
-        self._mongo_bucket = None
-        self._mongo_futures: list[Future] = []
-        self._mongo_executor = (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="telemetry-sync")
-            if self.session_id else None
-        )
+        self._records: List[Dict[str, Any]] = []
+        self._sample_stride = 1
 
-    def log_frame(self, result: Dict[str, Any], decision: Dict[str, Any]):
-        """
-        Record a single frame's vision results and safety decision to JSONL log.
-        """
-        self.frame_count += 1
-
-        record = {
-            "frame_index":             self.frame_count,
-            "timestamp":               result.get("timestamp", time.time()),
-            "face_detected":           result.get("face_detected", False),
-            "pose_detected":           result.get("pose_detected", False),
-            "estimated_distance_cm":   result.get("estimated_distance_cm"),
-            "head_pitch_deg":          result.get("head_pitch_deg"),
-            "head_yaw_deg":            result.get("head_yaw_deg"),
-            "head_roll_deg":           result.get("head_roll_deg"),
-            "shoulder_tilt_deg":       result.get("shoulder_tilt_deg"),
-            "mean_eye_open_ratio":     result.get("mean_eye_open_ratio"),
-            "blink_count":             result.get("blink_count", 0),
-            "blink_rate_per_min":      result.get("blink_rate_per_min", 0.0),
-            "squint_warning":          result.get("squint_warning", False),
-            "gaze_fixation_warning":   result.get("gaze_fixation_warning", False),
-            "forward_lean_warning":    result.get("forward_lean_warning", False),
-            "brightness_strain":       result.get("brightness_strain", "ok"),
-            "frame_status":            decision.get("frame_status", "UNKNOWN"),
-            "final_status":            decision.get("final_status", "UNKNOWN"),
-            "persisted_duration":     decision.get("persisted_duration", 0.0),
-            "reasons":                 decision.get("reasons", [])
-        }
-
-        line = json.dumps(record) + "\n"
-        self._f.write(line)
-        now = time.monotonic()
-        if now - self._last_flush_time >= 1.0:
-            self._f.flush()
-            self._last_flush_time = now
-
-        if self.session_id:
-            self._add_to_mongo_bucket(record)
+        # Exact running aggregates across ALL frames in the session
+        self._sums: Dict[str, float] = {}
+        self._counts: Dict[str, int] = {}
+        self._status_counts: Dict[str, int] = {"SAFE": 0, "WARNING": 0, "NON-SAFE": 0, "UNKNOWN": 0}
+        self._reason_counts: Dict[str, int] = {}
+        self._wellness_counts: Dict[str, int] = {}
+        self._total_blinks: int = 0
+        self._closed = False
 
     @staticmethod
-    def _finite_number(value: Any) -> Optional[float]:
+    def _finite_number(value: Any, ndigits: int = 3) -> Optional[float]:
         try:
             number = float(value)
         except (TypeError, ValueError):
             return None
-        return number if math.isfinite(number) else None
+        if not math.isfinite(number):
+            return None
+        return round(number, ndigits)
 
-    def _add_to_mongo_bucket(self, record: Dict[str, Any]) -> None:
-        """Accumulate a frame into a one-second aggregate and flush old buckets."""
-        bucket_start = int(record["timestamp"])
-        if self._mongo_bucket is None:
-            self._mongo_bucket = self._new_bucket(bucket_start, record)
-        elif bucket_start != self._mongo_bucket["bucket_start"]:
-            self._queue_bucket(self._mongo_bucket)
-            self._mongo_bucket = self._new_bucket(bucket_start, record)
-        else:
-            self._update_bucket(self._mongo_bucket, record)
+    def log_frame(self, result: Dict[str, Any], decision: Dict[str, Any]) -> None:
+        """
+        Accumulate a frame's vision metrics and safety decision in memory.
+        """
+        self.frame_count += 1
+        final_status = decision.get("final_status", "UNKNOWN")
+        reasons = list(decision.get("reasons", []))
 
-    @staticmethod
-    def _new_bucket(bucket_start: int, record: Dict[str, Any]) -> Dict[str, Any]:
-        bucket = {
-            "bucket_start": bucket_start,
-            "timestamp": bucket_start,
-            "frame_index": record["frame_index"],
-            "sample_count": 0,
-            "status_counts": {},
-            "reason_counts": {},
-            "_sums": {},
-            "_counts": {},
-        }
-        TelemetryLogger._update_bucket(bucket, record)
-        return bucket
+        # Exact status & violation counts
+        self._status_counts[final_status] = self._status_counts.get(final_status, 0) + 1
+        for reason in reasons:
+            self._reason_counts[reason] = self._reason_counts.get(reason, 0) + 1
 
-    @staticmethod
-    def _update_bucket(bucket: Dict[str, Any], record: Dict[str, Any]) -> None:
-        bucket["sample_count"] += 1
-        status = record.get("final_status", "UNKNOWN")
-        status_counts = bucket["status_counts"]
-        status_counts[status] = status_counts.get(status, 0) + 1
-        for reason in record.get("reasons", []):
-            reason_counts = bucket["reason_counts"]
-            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        b_strain = result.get("brightness_strain", "ok")
+        if b_strain and b_strain != "ok":
+            key = f"brightness_{b_strain}"
+            self._wellness_counts[key] = self._wellness_counts.get(key, 0) + 1
+        if result.get("squint_warning"):
+            self._wellness_counts["squint"] = self._wellness_counts.get("squint", 0) + 1
+        if result.get("gaze_fixation_warning"):
+            self._wellness_counts["gaze_fixation"] = self._wellness_counts.get("gaze_fixation", 0) + 1
+        if result.get("forward_lean_warning"):
+            self._wellness_counts["forward_lean"] = self._wellness_counts.get("forward_lean", 0) + 1
 
-        for field in (
-            "estimated_distance_cm",
-            "head_pitch_deg",
-            "head_yaw_deg",
-            "head_roll_deg",
-            "shoulder_tilt_deg",
-            "mean_eye_open_ratio",
-            "blink_rate_per_min",
-        ):
-            value = TelemetryLogger._finite_number(record.get(field))
-            if value is not None:
-                bucket["_sums"][field] = bucket["_sums"].get(field, 0.0) + value
-                bucket["_counts"][field] = bucket["_counts"].get(field, 0) + 1
-
-    def _queue_bucket(self, bucket: Dict[str, Any]) -> None:
-        if not self._mongo_executor:
-            return
-        document = {
-            "session_id": self.session_id,
-            "user_id": self.user_id,
-            "bucket_start": bucket["bucket_start"],
-            "timestamp": bucket["timestamp"],
-            "frame_index": bucket["frame_index"],
-            "sample_count": bucket["sample_count"],
-            "status_counts": bucket["status_counts"],
-            "reason_counts": bucket["reason_counts"],
-        }
-        for field, total in bucket["_sums"].items():
-            document[field] = total / bucket["_counts"][field]
-        dominant_status = max(
-            bucket["status_counts"],
-            key=bucket["status_counts"].get,
-            default="UNKNOWN",
-        )
-        document["final_status"] = dominant_status
-        self._mongo_futures.append(
-            self._mongo_executor.submit(self._insert_bucket, document)
-        )
-
-    @staticmethod
-    def _insert_bucket(document: Dict[str, Any]) -> None:
-        from backend.db.mongo import telemetry_col
-        telemetry_col().insert_one(document)
-
-    def close(self):
-        """Close log file, update latest_telemetry.jsonl, and sync records to MongoDB."""
-        if hasattr(self, "_f") and self._f and not self._f.closed:
-            self._f.flush()
-            self._f.close()
-
-        # Update latest_telemetry.jsonl
+        blink_count_val = result.get("blink_count", 0) or 0
         try:
-            if self.log_file.exists():
-                import shutil
-                shutil.copyfile(self.log_file, self.latest_log_file)
+            self._total_blinks = max(self._total_blinks, int(blink_count_val))
+        except (TypeError, ValueError):
+            pass
+
+        blink_rate_val = self._finite_number(result.get("blink_rate_per_min"), 2)
+        if blink_rate_val is not None and 0 < blink_rate_val < 12.0:
+            self._wellness_counts["low_blink_rate"] = self._wellness_counts.get("low_blink_rate", 0) + 1
+
+        for field in _AVG_FIELDS:
+            num = self._finite_number(result.get(field), 4)
+            if num is not None:
+                self._sums[field] = self._sums.get(field, 0.0) + num
+                self._counts[field] = self._counts.get(field, 0) + 1
+
+        # Store evenly downsampled timeline sample for charts / single local JSON
+        if (self.frame_count - 1) % self._sample_stride == 0:
+            record = {
+                "frame_index":           self.frame_count,
+                "timestamp":             self._finite_number(result.get("timestamp", time.time()), 3) or round(time.time(), 3),
+                "face_detected":         bool(result.get("face_detected", False)),
+                "pose_detected":         bool(result.get("pose_detected", False)),
+                "estimated_distance_cm": self._finite_number(result.get("estimated_distance_cm"), 2),
+                "head_pitch_deg":        self._finite_number(result.get("head_pitch_deg"), 2),
+                "head_yaw_deg":          self._finite_number(result.get("head_yaw_deg"), 2),
+                "head_roll_deg":         self._finite_number(result.get("head_roll_deg"), 2),
+                "shoulder_tilt_deg":     self._finite_number(result.get("shoulder_tilt_deg"), 2),
+                "mean_eye_open_ratio":   self._finite_number(result.get("mean_eye_open_ratio"), 3),
+                "blink_count":           self._total_blinks,
+                "blink_rate_per_min":    self._finite_number(result.get("blink_rate_per_min"), 1) or 0.0,
+                "squint_warning":        bool(result.get("squint_warning", False)),
+                "gaze_fixation_warning": bool(result.get("gaze_fixation_warning", False)),
+                "forward_lean_warning":  bool(result.get("forward_lean_warning", False)),
+                "brightness_strain":     b_strain or "ok",
+                "frame_status":          decision.get("frame_status", "UNKNOWN"),
+                "final_status":          final_status,
+                "persisted_duration":    self._finite_number(decision.get("persisted_duration"), 2) or 0.0,
+                "reasons":               reasons,
+            }
+            self._records.append(record)
+            if len(self._records) > self.max_records:
+                self._records = self._records[::2]
+                self._sample_stride *= 2
+
+    def get_records(self) -> List[Dict[str, Any]]:
+        """Return a snapshot copy of the bounded timeline records."""
+        return list(self._records)
+
+    def get_session_summary(self) -> Dict[str, Any]:
+        """Compute exact session-level averages across all processed frames."""
+        def _avg(field: str, ndigits: int = 1) -> Optional[float]:
+            cnt = self._counts.get(field, 0)
+            if cnt <= 0:
+                return None
+            return round(self._sums[field] / cnt, ndigits)
+
+        total = self.frame_count
+        safe_cnt = self._status_counts.get("SAFE", 0)
+        warn_cnt = self._status_counts.get("WARNING", 0)
+        ns_cnt = self._status_counts.get("NON-SAFE", 0)
+
+        posture_score = round(((safe_cnt + 0.5 * warn_cnt) / total) * 100.0, 1) if total > 0 else 100.0
+        dominant_status = (
+            max(self._status_counts, key=self._status_counts.get)
+            if total > 0 else "UNKNOWN"
+        )
+
+        return {
+            "sample_count":          total,
+            "dominant_status":       dominant_status,
+            "posture_score":         posture_score,
+            "safe_pct":              round((safe_cnt / total) * 100.0, 1) if total > 0 else 100.0,
+            "warning_pct":           round((warn_cnt / total) * 100.0, 1) if total > 0 else 0.0,
+            "non_safe_pct":          round((ns_cnt / total) * 100.0, 1) if total > 0 else 0.0,
+            "status_counts":         dict(self._status_counts),
+            "reason_counts":         dict(self._reason_counts),
+            "wellness_counts":       dict(self._wellness_counts),
+            "avg_distance_cm":       _avg("estimated_distance_cm", 1),
+            "avg_pitch_deg":         _avg("head_pitch_deg", 1),
+            "avg_yaw_deg":           _avg("head_yaw_deg", 1),
+            "avg_roll_deg":          _avg("head_roll_deg", 1),
+            "avg_shoulder_tilt_deg": _avg("shoulder_tilt_deg", 1),
+            "avg_eye_open_ratio":    _avg("mean_eye_open_ratio", 3),
+            "avg_blink_rate":        _avg("blink_rate_per_min", 1),
+            "total_blinks":          self._total_blinks,
+        }
+
+    def _cleanup_old_logs(self) -> None:
+        """Remove old per-session telemetry JSONL files so only one local JSON file remains."""
+        try:
+            for pattern in ("telemetry_*.jsonl", "latest_telemetry.jsonl"):
+                for old_file in self.logs_dir.glob(pattern):
+                    if old_file != self.log_file:
+                        try:
+                            old_file.unlink()
+                        except Exception:
+                            pass
         except Exception:
             pass
 
-        if self._mongo_bucket:
-            self._queue_bucket(self._mongo_bucket)
-            self._mongo_bucket = None
+    def close(self) -> Dict[str, Any]:
+        """
+        Write a single compact JSON file for the last session (`last_session.json`),
+        clean up older telemetry logs, and return the averaged session summary.
+        """
+        summary = self.get_session_summary()
+        if self._closed:
+            return summary
+        self._closed = True
 
-        if self._mongo_executor:
-            for future in self._mongo_futures:
-                try:
-                    future.result()
-                except Exception as e:
-                    print(f"[!] Warning: Failed to sync telemetry bucket to MongoDB: {e}")
-            self._mongo_executor.shutdown(wait=True)
-            print(f"[+] Synced {len(self._mongo_futures)} one-second telemetry buckets to MongoDB.")
-            self._mongo_futures.clear()
+        self._cleanup_old_logs()
+
+        payload = {
+            "session_id": self.session_id,
+            "user_id": self.user_id,
+            "ended_at": round(time.time(), 3),
+            "frame_count": self.frame_count,
+            "summary": summary,
+            "records": self._records,
+        }
+
+        tmp_file = self.logs_dir / f".tmp_{self.log_file.name}"
+        try:
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, separators=(",", ":"), allow_nan=False)
+            tmp_file.replace(self.log_file)
+        except Exception as e:
+            print(f"[!] Warning: Could not save local session JSON: {e}")
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except Exception:
+                pass
+
+        return summary

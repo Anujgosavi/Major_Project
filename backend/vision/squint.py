@@ -36,8 +36,13 @@ class SquintDetector:
     RATE_WINDOW_SEC    = 60.0
 
     def __init__(self, baseline_openness: float = 0.245):
+        self._baseline_openness = baseline_openness
+        self.reset()
+
+    def reset(self):
+        """Reset squint detector state for a new monitoring session."""
         self._ear_history: collections.deque = collections.deque(
-            [baseline_openness] * self.BASELINE_HISTORY,
+            [self._baseline_openness] * self.BASELINE_HISTORY,
             maxlen=self.BASELINE_HISTORY
         )
         self.is_squinting: bool = False

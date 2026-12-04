@@ -47,7 +47,6 @@ export const AuthProvider = ({ children }) => {
           }
         } catch (err) {
           console.error('Failed to restore session via network:', err);
-          // Keep existing user from localStorage on transient network errors
         }
       }
       setLoading(false);
@@ -91,6 +90,8 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = () => {
+    // Gracefully stop any active camera session before clearing token
+    api.stopKeepalive();
     localStorage.removeItem('ergonomics_token');
     localStorage.removeItem('ergonomics_user');
     setUser(null);
@@ -103,8 +104,8 @@ export const AuthProvider = ({ children }) => {
         alignItems: 'center',
         justifyContent: 'center',
         height: '100vh',
-        background: '#0a0f1d',
-        color: '#60a5fa',
+        background: '#18110b',
+        color: '#f2b7a9',
         fontFamily: 'Inter, sans-serif'
       }}>
         Loading session...

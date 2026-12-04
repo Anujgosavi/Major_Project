@@ -1,15 +1,14 @@
 // src/pages/Dashboard.js
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { 
-  Activity, 
-  Clock, 
-  ShieldAlert, 
-  Eye, 
-  TrendingUp, 
-  TrendingDown, 
+import {
+  Activity,
+  Clock,
+  ShieldAlert,
+  Eye,
+  TrendingUp,
+  TrendingDown,
   Calendar,
-  Filter,
   Download,
   RefreshCw,
   AlertCircle,
@@ -19,9 +18,10 @@ import {
   LineChart,
   PieChart,
   ChevronRight,
-  MoreVertical,
   Bell,
-  Settings
+  Settings,
+  FileSpreadsheet,
+  FileJson
 } from 'lucide-react';
 import api from '../utils/api';
 import './Dashboard.css';
@@ -34,7 +34,7 @@ export default function Dashboard() {
   const [recentSessions, setRecentSessions] = useState([]);
   const navigate = useNavigate();
 
-  const fetchDashboardData = async (period = selectedPeriod, isInitial = false) => {
+  const fetchDashboardData = useCallback(async (period, isInitial = false) => {
     if (isInitial) {
       setIsLoading(true);
     } else {
@@ -42,33 +42,36 @@ export default function Dashboard() {
     }
 
     try {
-      // 1. Fetch aggregate metrics filtered by period
       const analyticsRes = await api.get(`/api/sessions/analytics/summary?period=${period}`);
       if (analyticsRes.ok) {
         const aData = await analyticsRes.json();
         setAnalytics(aData);
       }
 
-      // 2. Fetch recent sessions
       const sessionsRes = await api.get('/api/sessions?limit=5');
       if (sessionsRes.ok) {
         const sData = await sessionsRes.json();
         const mapped = (sData.sessions || []).map((s) => {
           const started = s.started_at ? new Date(s.started_at) : new Date();
           const mins = Math.max(1, Math.round((s.duration_sec || 0) / 60));
-          const statusRaw = (s.final_stats?.status || s.status || 'SAFE').toUpperCase();
-          
-          let score = 94;
+          const summary = s.summary || {};
+          const finalStats = s.final_stats || {};
+          const statusRaw = (summary.dominant_status || finalStats.status || s.status || 'SAFE').toUpperCase();
+
+          let score = summary.posture_score ?? finalStats.posture_score;
+          if (score === undefined || score === null) {
+            score = statusRaw === 'WARNING' ? 75 : (statusRaw === 'DANGER' || statusRaw === 'NON-SAFE' ? 55 : 94);
+          }
+          score = Math.round(Number(score));
+
           let postureText = 'Good';
           let statusText = 'Excellent';
-          if (statusRaw === 'WARNING') {
-            score = 75;
-            postureText = 'Warning';
-            statusText = 'Needs Improvement';
-          } else if (statusRaw === 'DANGER') {
-            score = 55;
+          if (score < 70 || statusRaw === 'DANGER' || statusRaw === 'NON-SAFE') {
             postureText = 'Poor';
             statusText = 'Poor';
+          } else if (score < 85 || statusRaw === 'WARNING') {
+            postureText = 'Warning';
+            statusText = 'Needs Improvement';
           }
 
           return {
@@ -81,9 +84,8 @@ export default function Dashboard() {
             }),
             duration: `${mins} min${mins > 1 ? 's' : ''}`,
             status: statusText,
-            score: score,
+            score,
             posture: postureText,
-            breaks: 1,
             hasPdf: s.has_pdf
           };
         });
@@ -95,11 +97,11 @@ export default function Dashboard() {
       setIsLoading(false);
       setIsUpdating(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchDashboardData(selectedPeriod, analytics === null);
-  }, [selectedPeriod]);
+    fetchDashboardData(selectedPeriod, true);
+  }, [selectedPeriod, fetchDashboardData]);
 
   const handlePeriodChange = (period) => {
     if (period !== selectedPeriod) {
@@ -108,45 +110,45 @@ export default function Dashboard() {
   };
 
   const stats = [
-    { 
-      name: 'Posture Score', 
-      value: `${analytics?.avg_posture_score || 94}%`, 
+    {
+      name: 'Posture Score',
+      value: `${analytics?.avg_posture_score ?? 94}%`,
       change: '+5.2%',
       trend: 'up',
-      icon: Activity, 
+      icon: Activity,
       color: 'green',
       bg: 'rgba(16, 185, 129, 0.1)',
       description: analytics?.total_sessions ? `${analytics.total_sessions} sessions analyzed` : 'Above average'
     },
-    { 
-      name: 'Total Monitored Time', 
-      value: `${analytics ? (analytics.total_monitoring_minutes >= 60 ? `${(analytics.total_monitoring_minutes / 60).toFixed(1)} hrs` : `${analytics.total_monitoring_minutes} mins`) : '0 mins'}`, 
+    {
+      name: 'Total Monitored Time',
+      value: `${analytics ? (analytics.total_monitoring_minutes >= 60 ? `${(analytics.total_monitoring_minutes / 60).toFixed(1)} hrs` : `${analytics.total_monitoring_minutes} mins`) : '0 mins'}`,
       change: '+1.5%',
       trend: 'up',
-      icon: Clock, 
+      icon: Clock,
       color: 'blue',
-      bg: 'rgba(37, 99, 235, 0.1)',
-      description: 'Logged in MongoDB'
+      bg: 'rgba(212, 122, 91, 0.14)',
+      description: 'Averaged summaries synced'
     },
-    { 
-      name: 'Safety Warnings', 
-      value: `${analytics?.safety_violations || 0}`, 
-      change: analytics?.safety_violations ? '+1.2%' : '0%',
+    {
+      name: 'Safety Warnings',
+      value: `${analytics?.safety_violations || 0}`,
+      change: analytics?.safety_violations ? 'Active' : '0%',
       trend: analytics?.safety_violations ? 'up' : 'down',
-      icon: ShieldAlert, 
+      icon: ShieldAlert,
       color: 'red',
       bg: 'rgba(239, 68, 68, 0.1)',
       description: analytics?.safety_violations ? 'Needs attention' : 'Optimal compliance'
     },
-    { 
-      name: 'Avg Blink Rate', 
-      value: `${analytics?.avg_blink_rate || 14} / min`, 
-      change: '+3.1%',
+    {
+      name: 'Avg Blink Rate',
+      value: `${analytics?.avg_blink_rate ?? 14} / min`,
+      change: 'Healthy',
       trend: 'up',
-      icon: Eye, 
+      icon: Eye,
       color: 'purple',
-      bg: 'rgba(124, 58, 237, 0.1)',
-      description: 'Healthy range'
+      bg: 'rgba(242, 183, 169, 0.14)',
+      description: 'Ocular wellness baseline'
     },
     {
       name: 'Global Notifications',
@@ -155,30 +157,30 @@ export default function Dashboard() {
       trend: 'up',
       icon: Bell,
       color: 'blue',
-      bg: 'rgba(37, 99, 235, 0.1)',
+      bg: 'rgba(212, 122, 91, 0.14)',
       description: '20-20-20 & Hydration Active'
     },
     {
       name: 'MongoDB Cloud Sync',
       value: 'Atlas Connected',
-      change: 'Real-time',
+      change: 'Optimized',
       trend: 'up',
       icon: Settings,
       color: 'green',
       bg: 'rgba(16, 185, 129, 0.1)',
-      description: 'GridFS Reports Active'
+      description: 'Session Summaries & GridFS'
     }
   ];
 
-  const getStatusConfig = (status) => {
+  const getStatusConfig = (statusValue) => {
     const configs = {
       'Excellent': { icon: CheckCircle, color: 'success', bg: 'rgba(16, 185, 129, 0.1)' },
-      'Good': { icon: CheckCircle, color: 'info', bg: 'rgba(37, 99, 235, 0.1)' },
+      'Good': { icon: CheckCircle, color: 'info', bg: 'rgba(212, 122, 91, 0.14)' },
       'Needs Improvement': { icon: AlertCircle, color: 'warning', bg: 'rgba(245, 158, 11, 0.1)' },
       'Poor': { icon: XCircle, color: 'danger', bg: 'rgba(239, 68, 68, 0.1)' },
       'Warning': { icon: AlertCircle, color: 'warning', bg: 'rgba(245, 158, 11, 0.1)' }
     };
-    return configs[status] || configs['Good'];
+    return configs[statusValue] || configs['Good'];
   };
 
   const getScoreColor = (score) => {
@@ -190,7 +192,6 @@ export default function Dashboard() {
 
   return (
     <div className="dashboard-enhanced">
-      {/* Loading State */}
       {isLoading ? (
         <div className="dashboard-loader">
           <div className="loader-spinner">
@@ -200,7 +201,6 @@ export default function Dashboard() {
         </div>
       ) : (
         <>
-          {/* Page Header */}
           <div className="dashboard-header">
             <div className="header-left">
               <div className="header-badge">
@@ -214,26 +214,26 @@ export default function Dashboard() {
             </div>
             <div className="header-right">
               <div className="period-selector">
-                <button 
+                <button
                   className={`period-btn ${selectedPeriod === 'day' ? 'active' : ''}`}
                   onClick={() => handlePeriodChange('day')}
                 >
                   Day (24h)
                 </button>
-                <button 
+                <button
                   className={`period-btn ${selectedPeriod === 'week' ? 'active' : ''}`}
                   onClick={() => handlePeriodChange('week')}
                 >
                   Week (7d)
                 </button>
-                <button 
+                <button
                   className={`period-btn ${selectedPeriod === 'month' ? 'active' : ''}`}
                   onClick={() => handlePeriodChange('month')}
                 >
                   Month (30d)
                 </button>
               </div>
-              <button 
+              <button
                 className="action-btn"
                 onClick={() => fetchDashboardData(selectedPeriod)}
                 disabled={isUpdating}
@@ -248,14 +248,13 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Stats Grid */}
           <div className="stats-grid">
             {stats.map((item, index) => {
               const Icon = item.icon;
               const TrendIcon = item.trend === 'up' ? TrendingUp : TrendingDown;
               return (
-                <div 
-                  key={item.name} 
+                <div
+                  key={item.name}
                   className="stat-card"
                   style={{ animationDelay: `${index * 0.1}s` }}
                 >
@@ -278,7 +277,6 @@ export default function Dashboard() {
             })}
           </div>
 
-          {/* Charts Section */}
           <div className="charts-grid">
             <div className="chart-card">
               <div className="chart-header">
@@ -295,9 +293,9 @@ export default function Dashboard() {
                   <div className="chart-bars">
                     {(analytics?.weekly_trend || [88, 92, 85, 90, 95, 89, 94]).map((value, index) => (
                       <div key={index} className="chart-bar-wrapper">
-                        <div 
+                        <div
                           className="chart-bar"
-                          style={{ 
+                          style={{
                             height: `${value}%`,
                             backgroundColor: getScoreColor(value),
                             animationDelay: `${index * 0.1}s`
@@ -334,15 +332,15 @@ export default function Dashboard() {
                   return (
                     <div className="donut-placeholder">
                       <div className="donut-chart">
-                        <div 
-                          className="donut-segment" 
-                          style={{ 
+                        <div
+                          className="donut-segment"
+                          style={{
                             transform: 'rotate(0deg)',
                             background: `conic-gradient(var(--score-excellent) 0% ${endSafe}%, var(--score-fair) ${endSafe}% ${endWarning}%, var(--score-poor) ${endWarning}% 100%)`
                           }}
                         ></div>
                         <div className="donut-center">
-                          <span className="donut-value">{analytics?.avg_posture_score || 94}%</span>
+                          <span className="donut-value">{analytics?.avg_posture_score ?? 94}%</span>
                           <span className="donut-label">Average</span>
                         </div>
                       </div>
@@ -367,14 +365,13 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Recent Sessions Table */}
           <div className="sessions-card">
             <div className="sessions-header">
               <div className="sessions-title-wrapper">
                 <LineChart className="sessions-icon" />
                 <div>
                   <h3 className="sessions-title">Recent Sessions</h3>
-                  <p className="sessions-subtitle">Your latest logged sessions in MongoDB Atlas</p>
+                  <p className="sessions-subtitle">Your latest averaged session summaries & exports</p>
                 </div>
               </div>
               <div className="sessions-actions">
@@ -394,13 +391,13 @@ export default function Dashboard() {
                     <th>Score</th>
                     <th>Posture</th>
                     <th>Status</th>
-                    <th>Report</th>
+                    <th>Export & Report</th>
                   </tr>
                 </thead>
                 <tbody>
                   {recentSessions.length === 0 ? (
                     <tr>
-                      <td colSpan="6" style={{ textAlign: 'center', padding: '30px', color: '#94a3b8' }}>
+                      <td colSpan="6" style={{ textAlign: 'center', padding: '30px', color: '#9e8b82' }}>
                         No sessions recorded yet. Start monitoring to see your personal metrics!
                       </td>
                     </tr>
@@ -421,9 +418,9 @@ export default function Dashboard() {
                           </td>
                           <td>
                             <div className="score-indicator">
-                              <div 
+                              <div
                                 className="score-bar"
-                                style={{ 
+                                style={{
                                   width: `${session.score}%`,
                                   backgroundColor: getScoreColor(session.score)
                                 }}
@@ -432,9 +429,10 @@ export default function Dashboard() {
                             </div>
                           </td>
                           <td>
-                            <span className="posture-badge" style={{ 
-                              background: getStatusConfig(session.posture).bg 
-                            }}>
+                            <span
+                              className="posture-badge"
+                              style={{ background: getStatusConfig(session.posture).bg }}
+                            >
                               {session.posture}
                             </span>
                           </td>
@@ -445,17 +443,33 @@ export default function Dashboard() {
                             </span>
                           </td>
                           <td>
-                            {session.hasPdf ? (
-                              <button 
-                                className="row-action-btn"
-                                title="Download PDF Report"
-                                onClick={() => window.open(api.downloadUrl(`/api/sessions/${session.id}/pdf`), '_blank')}
+                            <div className="row-export-actions">
+                              <button
+                                className="export-chip-btn"
+                                title="Export CSV"
+                                onClick={() => api.openDownload(`/api/sessions/${session.id}/export?format=csv`)}
                               >
-                                <Download size={16} />
+                                <FileSpreadsheet size={13} />
+                                CSV
                               </button>
-                            ) : (
-                              <span style={{ color: '#64748b', fontSize: '0.8rem' }}>Telemetry Only</span>
-                            )}
+                              <button
+                                className="export-chip-btn"
+                                title="Export JSON"
+                                onClick={() => api.openDownload(`/api/sessions/${session.id}/export?format=json`)}
+                              >
+                                <FileJson size={13} />
+                                JSON
+                              </button>
+                              {session.hasPdf && (
+                                <button
+                                  className="row-action-btn"
+                                  title="Download PDF Report"
+                                  onClick={() => api.openDownload(`/api/sessions/${session.id}/pdf`)}
+                                >
+                                  <Download size={16} />
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );

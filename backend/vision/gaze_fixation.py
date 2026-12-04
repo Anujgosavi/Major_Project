@@ -30,6 +30,10 @@ class GazeFixationDetector:
     RATE_WINDOW_SEC    = 60.0
 
     def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Reset gaze fixation detector state for a new monitoring session."""
         self._gaze_buf: Deque[Tuple[float, float]] = collections.deque(maxlen=self.HISTORY)
         self.is_fixated: bool = False
         self._still_since: Optional[float] = None

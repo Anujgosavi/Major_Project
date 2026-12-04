@@ -32,6 +32,10 @@ class ForwardLeanDetector:
     RESOLVE_THRESH   = 1.10    # hysteresis: must reduce to <10% to clear
 
     def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Reset forward lean detector state for a new monitoring session."""
         self._baseline_samples: list = []
         self._baseline: Optional[float] = None
         self.is_leaning: bool = False

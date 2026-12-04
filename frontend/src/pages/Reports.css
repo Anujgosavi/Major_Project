@@ -914,3 +914,26 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+
+/* ── CSV / JSON Export Mini Buttons ── */
+.export-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(212, 122, 91, 0.12);
+  border: 1px solid rgba(212, 122, 91, 0.25);
+  color: #f2b7a9;
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.export-mini-btn:hover {
+  background: rgba(212, 122, 91, 0.25);
+  color: #fdfaf7;
+}

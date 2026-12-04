@@ -28,6 +28,22 @@ def load_telemetry(log_file: Path) -> List[Dict[str, Any]]:
         print(f"[!] Log file not found: {log_file}")
         return records
 
+    try:
+        with open(log_file, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        if not raw:
+            return records
+        # Support single compact JSON file (e.g. last_session.json)
+        if raw.startswith("{") or raw.startswith("["):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+                return parsed["records"]
+            if isinstance(parsed, list):
+                return parsed
+    except Exception:
+        pass
+
+    # Fallback: JSONL format
     with open(log_file, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -108,21 +124,27 @@ def generate_pdf_report(
     telemetry_path: Optional[Path] = None,
     output_pdf: str = "Ergonomic_Report.pdf",
     output_dir: Optional[Path] = None,
-    api_key: Optional[str] = None
+    api_key: Optional[str] = None,
+    records: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Path]:
     """
-    Generate an ergonomic PDF report from a telemetry JSONL file.
+    Generate an ergonomic PDF report from in-memory records or a telemetry JSON/JSONL file.
     Can be called directly from Python code (e.g. server.py) without subprocess.
     """
     out_dir = Path(output_dir) if output_dir else REPORTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    target_log = Path(telemetry_path) if telemetry_path else (LOGS_DIR / "latest_telemetry.jsonl")
-    records = load_telemetry(target_log)
-    if not records:
-        fallback_log = LOGS_DIR / "latest_telemetry.jsonl"
-        if fallback_log.exists() and fallback_log != target_log:
-            records = load_telemetry(fallback_log)
+    if records is None:
+        default_json = LOGS_DIR / "last_session.json"
+        legacy_jsonl = LOGS_DIR / "latest_telemetry.jsonl"
+        target_log = Path(telemetry_path) if telemetry_path else (default_json if default_json.exists() else legacy_jsonl)
+        records = load_telemetry(target_log)
+        if not records:
+            for fallback in (default_json, legacy_jsonl):
+                if fallback.exists() and fallback != target_log:
+                    records = load_telemetry(fallback)
+                    if records:
+                        break
 
     if not records:
         print("[!] Error: No telemetry records available for report generation.")
